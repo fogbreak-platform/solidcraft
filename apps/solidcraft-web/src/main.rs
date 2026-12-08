@@ -1334,6 +1334,76 @@ mod web {
         Ok(uint8_arr.to_vec())
     }
 
+    #[derive(Clone, Debug)]
+    struct WebDisplay;
+
+    impl eframe::wgpu::rwh::HasDisplayHandle for WebDisplay {
+        fn display_handle(
+            &self,
+        ) -> Result<eframe::wgpu::rwh::DisplayHandle<'_>, eframe::wgpu::rwh::HandleError> {
+            Ok(eframe::wgpu::rwh::DisplayHandle::web())
+        }
+    }
+
+    async fn ensure_existing_wgpu(
+        canvas: &web_sys::HtmlCanvasElement,
+        force_webgl: bool,
+    ) -> Result<eframe::egui_wgpu::WgpuSetupExisting, String> {
+        let backends = if force_webgl {
+            eframe::wgpu::Backends::GL
+        } else {
+            eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL
+        };
+        let descriptor = eframe::wgpu::InstanceDescriptor {
+            backends,
+            flags: eframe::wgpu::InstanceFlags::from_build_config().with_env(),
+            backend_options: eframe::wgpu::BackendOptions::from_env_or_default(),
+            memory_budget_thresholds: eframe::wgpu::MemoryBudgetThresholds::default(),
+            display: Some(Box::new(WebDisplay)),
+        };
+        let instance = eframe::wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
+        let surface = instance
+            .create_surface(eframe::wgpu::SurfaceTarget::Canvas(canvas.clone()))
+            .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+        let adapter = instance
+            .request_adapter(&eframe::wgpu::RequestAdapterOptions {
+                power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|e| format!("failed to acquire wgpu adapter: {e:?}"))?;
+        let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+            eframe::wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            eframe::wgpu::Limits::default()
+        };
+        let required_limits = eframe::wgpu::Limits {
+            max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.max(8192),
+            ..base_limits
+        };
+        let required_features = adapter.features()
+            & (eframe::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+                | eframe::wgpu::Features::INDIRECT_FIRST_INSTANCE);
+        let (device, queue) = adapter
+            .request_device(&eframe::wgpu::DeviceDescriptor {
+                label: Some("solidcraft-web-wgpu-device"),
+                required_features,
+                required_limits,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("failed to request wgpu device: {e}"))?;
+        drop(surface);
+        Ok(eframe::egui_wgpu::WgpuSetupExisting {
+            instance,
+            adapter,
+            device,
+            queue,
+        })
+    }
+
     pub fn start() {
         eframe::WebLogger::init(log::LevelFilter::Info).ok();
         solidcraft_ui_egui::i18n::install();
@@ -1356,19 +1426,16 @@ mod web {
             // The window's pass (egui's) has no depth buffer: the scene has its own
             // (`install_viewport`).
             let mut options = eframe::WebOptions { depth_buffer: 0, ..Default::default() };
-            if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-                if webgl() {
-                    create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+            let existing = match ensure_existing_wgpu(&canvas, webgl()).await {
+                Ok(existing) => existing,
+                Err(err) => {
+                    if let Some(el) = document.get_element_by_id(LOADING_ID) {
+                        el.set_inner_html(&format!("<p>SolidCraft failed to start: {err}</p><p>A browser with WebGPU or WebGL2 is required.</p>"));
+                    }
+                    return;
                 }
-                // Indirect draws that start at an instance, where the browser has them: instanced
-                // meshes are drawn a call per pipeline (`solidcraft_viewport_gpu::INDIRECT_DRAWS`).
-                let base = create.device_descriptor.clone();
-                create.device_descriptor = std::sync::Arc::new(move |adapter| {
-                    let mut d = base(adapter);
-                    d.required_features |= adapter.features() & eframe::wgpu::Features::INDIRECT_FIRST_INSTANCE;
-                    d
-                });
-            }
+            };
+            options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
             let mouse_canvas = canvas.clone();
             let runner = eframe::WebRunner::new();
             let result = runner
