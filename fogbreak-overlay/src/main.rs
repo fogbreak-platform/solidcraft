@@ -56,6 +56,177 @@ mod web {
         tx: Sender<Result<Value, String>>,
     }
 
+    #[derive(Clone, Debug)]
+    struct PrinterBedOverlay {
+        width_mm: f64,
+        depth_mm: f64,
+        height_mm: f64,
+        label: Option<String>,
+        fits: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ToolpathSegmentOverlay {
+        from: [f64; 3],
+        to: [f64; 3],
+        layer_index: usize,
+        color: egui::Color32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ToolpathOverlay {
+        enabled: bool,
+        max_layer: usize,
+        segments: Vec<ToolpathSegmentOverlay>,
+    }
+
+    const MAX_TOOLPATH_OVERLAY_SEGMENTS: usize = 250_000;
+
+    fn parse_vec3(val: Option<&Value>) -> Option<[f64; 3]> {
+        let arr = val?.as_array()?;
+        if arr.len() < 3 {
+            return None;
+        }
+        let x = arr.first()?.as_f64()?;
+        let y = arr.get(1)?.as_f64()?;
+        let z = arr.get(2)?.as_f64()?;
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            Some([x, y, z])
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex_color(raw: Option<&str>) -> egui::Color32 {
+        let Some(s) = raw.map(str::trim) else {
+            return egui::Color32::from_rgb(56, 189, 248);
+        };
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if hex.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            )
+        {
+            return egui::Color32::from_rgb(r, g, b);
+        }
+        egui::Color32::from_rgb(56, 189, 248)
+    }
+
+    fn draw_fdm_overlays(shared: &SharedSolid, ui: &egui::Ui) {
+        if shared.printer_bed.is_none() && shared.toolpath_preview.is_none() {
+            return;
+        }
+        let Some(vp_rect) = shared.app.viewport.rect else {
+            return;
+        };
+        if vp_rect.width() <= 1.0 || vp_rect.height() <= 1.0 {
+            return;
+        }
+        let proj = viewport::projection(&shared.app, vp_rect);
+        let painter = ui.painter_at(vp_rect);
+        let to_pt = |p: [f64; 3]| -> Option<egui::Pos2> {
+            let m = &proj.vp.0;
+            let cx = m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0];
+            let cy = m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1];
+            let cw = m[0][3] * p[0] + m[1][3] * p[1] + m[2][3] * p[2] + m[3][3];
+            if cw <= 1e-9 {
+                return None;
+            }
+            let nx = cx / cw;
+            let ny = cy / cw;
+            Some(egui::pos2(
+                proj.rect.left() + ((nx + 1.0) * 0.5 * proj.rect.width() as f64) as f32,
+                proj.rect.top() + ((1.0 - ny) * 0.5 * proj.rect.height() as f64) as f32,
+            ))
+        };
+
+        if let Some(bed) = &shared.printer_bed {
+            let hx = bed.width_mm * 0.5;
+            let hy = bed.depth_mm * 0.5;
+            let hz = bed.height_mm;
+            let base_color = if bed.fits {
+                egui::Color32::from_rgba_unmultiplied(45, 212, 191, 210)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(244, 63, 94, 230)
+            };
+            let cage_color = if bed.fits {
+                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 95)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(244, 63, 94, 130)
+            };
+            let b = [
+                [-hx, -hy, 0.0],
+                [hx, -hy, 0.0],
+                [hx, hy, 0.0],
+                [-hx, hy, 0.0],
+            ];
+            let t = [
+                [-hx, -hy, hz],
+                [hx, -hy, hz],
+                [hx, hy, hz],
+                [-hx, hy, hz],
+            ];
+            for i in 0..4 {
+                let next = (i + 1) % 4;
+                if let (Some(p0), Some(p1)) = (to_pt(b[i]), to_pt(b[next])) {
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.5, base_color));
+                }
+                if let (Some(p0), Some(p1)) = (to_pt(t[i]), to_pt(t[next])) {
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.0, cage_color));
+                }
+                if let (Some(p0), Some(p1)) = (to_pt(b[i]), to_pt(t[i])) {
+                    painter.line_segment([p0, p1], egui::Stroke::new(1.0, cage_color));
+                }
+            }
+            if hx > 2.0 && hy > 2.0 {
+                let mx = hx - 1.0;
+                let my = hy - 1.0;
+                let m = [
+                    [-mx, -my, 0.0],
+                    [mx, -my, 0.0],
+                    [mx, my, 0.0],
+                    [-mx, my, 0.0],
+                ];
+                let margin_color = egui::Color32::from_rgba_unmultiplied(251, 191, 36, 110);
+                for i in 0..4 {
+                    let next = (i + 1) % 4;
+                    if let (Some(p0), Some(p1)) = (to_pt(m[i]), to_pt(m[next])) {
+                        painter.line_segment([p0, p1], egui::Stroke::new(1.0, margin_color));
+                    }
+                }
+            }
+            if let Some(label) = &bed.label
+                && let Some(anchor) = to_pt([-hx, -hy, 0.0])
+            {
+                let status_txt = if bed.fits { "FITS" } else { "EXCEEDS BED" };
+                painter.text(
+                    anchor + egui::vec2(6.0, -6.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("{label} ({status_txt})"),
+                    egui::FontId::proportional(11.0),
+                    base_color,
+                );
+            }
+        }
+
+        if let Some(tp) = &shared.toolpath_preview
+            && tp.enabled
+        {
+            for seg in &tp.segments {
+                if seg.layer_index > tp.max_layer {
+                    continue;
+                }
+                if let (Some(p0), Some(p1)) = (to_pt(seg.from), to_pt(seg.to)) {
+                    let is_active_layer = seg.layer_index == tp.max_layer;
+                    let width = if is_active_layer { 1.8 } else { 1.0 };
+                    painter.line_segment([p0, p1], egui::Stroke::new(width, seg.color));
+                }
+            }
+        }
+    }
+
     pub struct SharedSolid {
         app: SolveApp,
         queue: CommandQueue,
@@ -68,6 +239,8 @@ mod web {
         applied_dark: Option<bool>,
         revision: u64,
         ready_emitted: bool,
+        printer_bed: Option<PrinterBedOverlay>,
+        toolpath_preview: Option<ToolpathOverlay>,
     }
 
     impl SharedSolid {
@@ -279,6 +452,117 @@ mod web {
                         let _ = tx.send(Err(err));
                     }
                 },
+                "solid.setPrinterBed" => {
+                    if params.get("clear").and_then(Value::as_bool) == Some(true) {
+                        self.printer_bed = None;
+                        let _ = tx.send(Ok(json!({ "ok": true, "command": "solid.setPrinterBed", "cleared": true })));
+                        return;
+                    }
+                    let width_mm = params
+                        .get("widthMm")
+                        .or_else(|| params.get("width_mm"))
+                        .or_else(|| params.get("length"))
+                        .and_then(Value::as_f64);
+                    let depth_mm = params
+                        .get("depthMm")
+                        .or_else(|| params.get("depth_mm"))
+                        .or_else(|| params.get("width"))
+                        .and_then(Value::as_f64);
+                    let height_mm = params
+                        .get("heightMm")
+                        .or_else(|| params.get("height_mm"))
+                        .or_else(|| params.get("height"))
+                        .and_then(Value::as_f64);
+                    let (Some(w), Some(d), Some(h)) = (width_mm, depth_mm, height_mm) else {
+                        let _ = tx.send(Err("solid.setPrinterBed requires positive widthMm, depthMm, and heightMm".to_string()));
+                        return;
+                    };
+                    if !(w.is_finite() && d.is_finite() && h.is_finite() && w > 0.0 && d > 0.0 && h > 0.0) {
+                        let _ = tx.send(Err("solid.setPrinterBed dimensions must be positive finite numbers".to_string()));
+                        return;
+                    }
+                    let label = params.get("label").and_then(Value::as_str).map(str::to_string);
+                    let fits = params.get("fits").and_then(Value::as_bool).unwrap_or(true);
+                    self.printer_bed = Some(PrinterBedOverlay {
+                        width_mm: w,
+                        depth_mm: d,
+                        height_mm: h,
+                        label: label.clone(),
+                        fits,
+                    });
+                    let _ = tx.send(Ok(json!({
+                        "ok": true,
+                        "command": "solid.setPrinterBed",
+                        "widthMm": w,
+                        "depthMm": d,
+                        "heightMm": h,
+                        "label": label,
+                        "fits": fits,
+                    })));
+                }
+                "toolpath.setPreview" => {
+                    let raw_segments = params.get("segments").and_then(Value::as_array);
+                    let enabled = params
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| raw_segments.is_some_and(|arr| !arr.is_empty()));
+                    let max_layer = params
+                        .get("maxLayer")
+                        .or_else(|| params.get("max_layer"))
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize)
+                        .unwrap_or(usize::MAX);
+                    if !enabled {
+                        self.toolpath_preview = None;
+                        let _ = tx.send(Ok(json!({
+                            "ok": true,
+                            "command": "toolpath.setPreview",
+                            "enabled": false,
+                            "segmentCount": 0,
+                        })));
+                        return;
+                    }
+                    let mut segments = Vec::new();
+                    if let Some(arr) = raw_segments {
+                        for item in arr.iter().take(MAX_TOOLPATH_OVERLAY_SEGMENTS) {
+                            let Some(from) = parse_vec3(item.get("from")) else {
+                                continue;
+                            };
+                            let Some(to) = parse_vec3(item.get("to")) else {
+                                continue;
+                            };
+                            let layer_index = item
+                                .get("layerIndex")
+                                .or_else(|| item.get("layer_index"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize;
+                            let color = parse_hex_color(
+                                item.get("colorHex")
+                                    .or_else(|| item.get("color_hex"))
+                                    .and_then(Value::as_str),
+                            );
+                            segments.push(ToolpathSegmentOverlay {
+                                from,
+                                to,
+                                layer_index,
+                                color,
+                            });
+                        }
+                    }
+                    let count = segments.len();
+                    self.toolpath_preview = Some(ToolpathOverlay {
+                        enabled: true,
+                        max_layer,
+                        segments,
+                    });
+                    let _ = tx.send(Ok(json!({
+                        "ok": true,
+                        "command": "toolpath.setPreview",
+                        "enabled": true,
+                        "maxLayer": max_layer,
+                        "segmentCount": count,
+                    })));
+                }
                 "view.fit" => {
                     self.dispatch_control("ui.view", json!({ "view": "fit" }), tx);
                 }
@@ -467,6 +751,8 @@ mod web {
                         .map(|c| c.id.to_string())
                         .collect();
                     caps.push("plugin.run".to_string());
+                    caps.push("solid.setPrinterBed".to_string());
+                    caps.push("toolpath.setPreview".to_string());
                     host_bridge::emit_ready(&caps);
                 }
             }
@@ -533,10 +819,12 @@ mod web {
                 PanelSlice::Full => {
                     shared.app.embed_editor = theme::chrome_config(embedded).suppress_native_menus();
                     shared.app.ui(ui);
+                    draw_fdm_overlays(&shared, ui);
                     shared.app.retain_view_pictures(frame.wgpu_render_state());
                 }
                 PanelSlice::Viewport => {
                     viewport::show(&mut shared.app, ui);
+                    draw_fdm_overlays(&shared, ui);
                     shared.app.retain_view_pictures(frame.wgpu_render_state());
                 }
                 PanelSlice::Outliner => Self::draw_outliner(&mut shared.app, ui),
@@ -657,6 +945,8 @@ mod web {
             applied_dark: None,
             revision: 0,
             ready_emitted: false,
+            printer_bed: None,
+            toolpath_preview: None,
         }));
         SHARED_APP.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&shared)));
         shared

@@ -753,11 +753,7 @@ pub fn install_rpc(queue: CommandQueue, ctx: egui::Context) {
     for alias in ["commands", "listCommands"] {
         let f = Closure::<dyn Fn() -> Promise>::new(|| {
             future_to_promise(async {
-                let list: Vec<Value> = solidcraft_engine::cmd::command_specs()
-                    .into_iter()
-                    .map(|c| Value::String(c.id.to_string()))
-                    .collect();
-                Ok(to_js(&Value::Array(list)))
+                Ok(to_js(&all_commands_json()))
             })
         });
         let _ = Reflect::set(&handle, &JsValue::from_str(alias), f.as_ref().unchecked_ref());
@@ -878,6 +874,54 @@ pub fn install_rpc(queue: CommandQueue, ctx: egui::Context) {
 }
 
 pub fn describe_command_json(command: &str) -> Value {
+    if command.eq_ignore_ascii_case("solid.setPrinterBed") {
+        return json!({
+            "id": "solid.setPrinterBed",
+            "label": "Set Printer Bed Overlay",
+            "summary": "Configure the 3D printer build volume cage, 1 mm bed margin guide, and fit status overlay.",
+            "tab": "Inspect",
+            "panel": "Viewport",
+            "shortcut": null,
+            "params": ["widthMm", "depthMm", "heightMm", "label", "fits", "clear"],
+            "mutates": false,
+            "undoable": false,
+            "readsModel": false,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "widthMm": { "type": "number" },
+                    "depthMm": { "type": "number" },
+                    "heightMm": { "type": "number" },
+                    "label": { "type": "string" },
+                    "fits": { "type": "boolean" },
+                    "clear": { "type": "boolean" }
+                }
+            }
+        });
+    }
+    if command.eq_ignore_ascii_case("toolpath.setPreview") {
+        return json!({
+            "id": "toolpath.setPreview",
+            "label": "Set Toolpath Preview Overlay",
+            "summary": "Render sliced G-code layer toolpath segments up to maxLayer inside the 3D viewport.",
+            "tab": "Inspect",
+            "panel": "Viewport",
+            "shortcut": null,
+            "params": ["enabled", "maxLayer", "colorBy", "segments"],
+            "mutates": false,
+            "undoable": false,
+            "readsModel": false,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "maxLayer": { "type": "integer" },
+                    "colorBy": { "type": "string" },
+                    "segments": { "type": "array" }
+                }
+            }
+        });
+    }
     let specs = solidcraft_engine::cmd::command_specs();
     let spec = specs
         .iter()
@@ -911,10 +955,12 @@ pub fn describe_command_json(command: &str) -> Value {
 }
 
 pub fn all_commands_json() -> Value {
-    let list: Vec<Value> = solidcraft_engine::cmd::command_specs()
+    let mut list: Vec<Value> = solidcraft_engine::cmd::command_specs()
         .into_iter()
         .map(|c| Value::String(c.id.to_string()))
         .collect();
+    list.push(Value::String("solid.setPrinterBed".to_string()));
+    list.push(Value::String("toolpath.setPreview".to_string()));
     Value::Array(list)
 }
 
